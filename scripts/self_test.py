@@ -23,6 +23,9 @@
   S4 创建请求未落库即断开 -> 真实重启控制器 -> 查询为空 -> 补跑成功且不重复；
   S5 建成后丢回执 -> 真实重启控制器 -> 查询对账发现已建 Job -> 不再创建；
   S6 多日 4 个计划点 + 每轮额度 3 的多次截断续跑；
+  S7 额度恒为 1 -> 4 轮各 1 次调用建完双 Job，两次真实重启接续（核心修复回归）；
+  S8 额度 1 查空留检查点后时钟越过截止 -> 下轮零调用、全部过期、不创建；
+  S9 额度 1 + 丢回执 -> 重启后先查询核实命中、不重复创建，再续建第二点；
   另校验 /docs 与 /openapi.json 可访问。
 """
 
@@ -580,6 +583,215 @@ def scenario_multi_day_quota_truncation(stack: Stack, rep: Reporter) -> None:
     rep.check("每轮调用数均不超过额度 3", all(r["calls_used"] <= 3 for r in rounds))
 
 
+def scenario_quota_one_forever_with_restart(stack: Stack, rep: Reporter) -> None:
+    """S7 本题修复回归：默认双 01:30 场景、时钟停在 07:30（恢复后、12:00 截止前），
+    每轮额度恒为 1（每轮只给一次调用），4 轮建完两个 Job；中途两次真实重启
+    （分别落在“第一点查空检查点后”和“第二点查空检查点后”）仍可接续。"""
+    rep.section("S7 额度恒为 1：每轮 1 次调用建完双 Job + 中途重启接续")
+    cfg = stack.configure(CANONICAL_CONFIG)
+    u1, u2 = cfg["slots"][0]["slot_uid"], cfg["slots"][1]["slot_uid"]
+    n1 = cfg["slots"][0]["job_name"]
+    n2 = cfg["slots"][1]["job_name"]
+    stack.advance("2026-11-01T07:30:00Z")  # 停在恢复时刻；距 12:00 补跑截止还早
+
+    r1 = stack.run_round(1, note="S7 R1 quota=1 查询第一点")
+    rep.check("R1 仅 1 次查询且 ok_empty、计费",
+              r1["round"]["calls_used"] == 1
+              and [(c["kind"], c["result"]) for c in r1["calls"]] == [("query", "ok_empty")]
+              and r1["calls"][0]["charged"] == 1,
+              f"calls={[(c['kind'], c['result']) for c in r1['calls']]}")
+    cur = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("R1 后第一点仍 scheduled 但已落 query_empty 跨轮检查点",
+              cur[u1]["status"] == "scheduled"
+              and cur[u1]["reconcile_phase"] == "query_empty_pending_create"
+              and cur[u1]["query_round_id"] == r1["round"]["id"],
+              f"status={cur[u1]['status']} phase={cur[u1].get('reconcile_phase')}")
+
+    # 真实重启控制器（spawn 模式 kill 进程再拉起；docker 模式 compose restart）
+    stack.restart_controller()
+    health = stack.get("/api/health")
+    rep.check("第一次重启后控制器健康且 API 可达",
+              health["controller"] == "ok" and health["api_server"].get("reachable") is True,
+              f"pid={health['pid']}")
+    cur = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("重启后检查点与历史轮次从 SQLite 恢复",
+              cur[u1]["reconcile_phase"] == "query_empty_pending_create"
+              and len(stack.rounds()) >= 1)
+
+    r2 = stack.run_round(1, note="S7 R2 quota=1 凭检查点续建第一点")
+    rep.check("R2 只发 1 次创建（不重复查询）且 ok",
+              r2["round"]["calls_used"] == 1
+              and [(c["kind"], c["result"]) for c in r2["calls"]] == [("create", "ok")],
+              f"calls={[(c['kind'], c['result']) for c in r2['calls']]}")
+    cur = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("第一点在 R2 建成，created_round_id 指向 R2，Job 名正确",
+              cur[u1]["status"] == "created"
+              and cur[u1]["job_name_actual"] == n1
+              and cur[u1]["created_round_id"] == r2["round"]["id"]
+              and cur[u1]["reconcile_phase"] == "none",
+              f"status={cur[u1]['status']} round={cur[u1].get('created_round_id')}")
+    rep.check("R2 响应标明这是跨轮续建",
+              any(o.get("outcome") == "created_resumed"
+                  and o.get("resumed_from_round") == r1["round"]["id"]
+                  for o in r2["outcomes"]),
+              f"outcomes={[o.get('outcome') for o in r2['outcomes']]}")
+
+    r3 = stack.run_round(1, note="S7 R3 quota=1 查询第二点")
+    rep.check("R3 仅 1 次查询第二点且 ok_empty",
+              r3["round"]["calls_used"] == 1
+              and [(c["kind"], c["result"]) for c in r3["calls"]] == [("query", "ok_empty")],
+              f"calls={[(c['kind'], c['result']) for c in r3['calls']]}")
+    cur = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("R3 后第二点落 query_empty 检查点",
+              cur[u2]["status"] == "scheduled"
+              and cur[u2]["reconcile_phase"] == "query_empty_pending_create",
+              f"phase={cur[u2].get('reconcile_phase')}")
+
+    # 第二次重启：恰好在“第二点查空、创建未发”之间
+    stack.restart_controller()
+    stack.get("/api/health")
+    r4 = stack.run_round(1, note="S7 R4 quota=1 重启后续建第二点")
+    rep.check("R4 重启后只发 1 次创建且 ok，轮次 completed",
+              r4["round"]["status"] == "completed"
+              and r4["round"]["calls_used"] == 1
+              and [(c["kind"], c["result"]) for c in r4["calls"]] == [("create", "ok")],
+              f"status={r4['round']['status']} calls={[(c['kind'], c['result']) for c in r4['calls']]}")
+    cur = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("两个计划点均 created，建成轮次分别为 R2/R4",
+              cur[u1]["status"] == "created" and cur[u2]["status"] == "created"
+              and cur[u2]["job_name_actual"] == n2
+              and cur[u1]["created_round_id"] == r2["round"]["id"]
+              and cur[u2]["created_round_id"] == r4["round"]["id"],
+              f"u1.round={cur[u1].get('created_round_id')} u2.round={cur[u2].get('created_round_id')}")
+
+    jobs = stack.api_jobs()
+    rep.check("模拟 API 恰好 2 个 Job 且名字对应两个 UTC 瞬间",
+              len(jobs) == 2 and {j["metadata"]["name"] for j in jobs} == {n1, n2},
+              f"jobs={sorted(j['metadata']['name'] for j in jobs)}")
+
+    all_calls = stack.get("/api/calls")["items"]
+    s7_round_ids = {r1["round"]["id"], r2["round"]["id"], r3["round"]["id"], r4["round"]["id"]}
+    s7_calls = [c for c in all_calls if c["round_id"] in s7_round_ids]
+    rep.check("台账完整记录 4 次调用（每轮 seq=1、全部扣费 charged=1）",
+              len(s7_calls) == 4
+              and [(c["round_id"], c["seq"], c["kind"]) for c in s7_calls] == [
+                  (r1["round"]["id"], 1, "query"),
+                  (r2["round"]["id"], 1, "create"),
+                  (r3["round"]["id"], 1, "query"),
+                  (r4["round"]["id"], 1, "create"),
+              ] and all(c["charged"] == 1 for c in s7_calls),
+              f"calls={[(c['round_id'], c['seq'], c['kind'], c['result']) for c in s7_calls]}")
+    for uid, name in ((u1, n1), (u2, n2)):
+        uid_calls = [c for c in all_calls if c["slot_uid"] == uid]
+        rep.check(f"计划点 {name} 台账为 1 查询 + 1 创建，且仅 1 次创建",
+                  [c["kind"] for c in uid_calls] == ["query", "create"]
+                  and sum(1 for c in uid_calls if c["kind"] == "create") == 1,
+                  f"calls={[(c['round_id'], c['kind'], c['result']) for c in uid_calls]}")
+
+    r5 = stack.run_round(1, note="S7 幂等复检")
+    rep.check("全部建成后再跑 quota=1：0 调用且 Job 仍为 2 个",
+              r5["round"]["calls_used"] == 0 and len(stack.api_jobs()) == 2)
+
+
+def scenario_quota_one_deadline_after_empty(stack: Stack, rep: Reporter) -> None:
+    """S8 上轮查空留下检查点后，把时钟推进过补跑截止：下轮只过期清扫，
+    即使检查点存在也不能创建。"""
+    rep.section("S8 上轮查空后已过截止 -> 下轮只跳过、不创建")
+    cfg = stack.configure(CANONICAL_CONFIG)
+    u1 = cfg["slots"][0]["slot_uid"]
+    stack.advance("2026-11-01T07:30:00Z")
+    r1 = stack.run_round(1, note="S8 R1 查空检查点")
+    rep.check("R1 第一点查询 ok_empty 并留下检查点",
+              r1["round"]["calls_used"] == 1
+              and r1["calls"][0]["kind"] == "query"
+              and r1["calls"][0]["result"] == "ok_empty",
+              f"calls={[(c['kind'], c['result']) for c in r1['calls']]}")
+    cur = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("检查点已持久化",
+              cur[u1]["reconcile_phase"] == "query_empty_pending_create")
+
+    stack.advance("2026-11-01T12:01:00Z")  # 已过 12:00 截止
+    r2 = stack.run_round(1, note="S8 R2 过截止后")
+    rep.check("过截止后的轮次 0 次 API 调用（过期清扫不扣额度）",
+              r2["round"]["calls_used"] == 0,
+              f"used={r2['round']['calls_used']} status={r2['round']['status']}")
+    slots = stack.slots()
+    rep.check("两个计划点均 skipped_expired 且检查点清除",
+              all(s["status"] == "skipped_expired" for s in slots)
+              and all(s.get("reconcile_phase") == "none" for s in slots),
+              f"statuses={[(s['slot_uid'][-12:], s['status']) for s in slots]}")
+    all_calls = stack.get("/api/calls")["items"]
+    rep.check("全程只有 R1 的 1 次查询，没有任何创建调用",
+              len(all_calls) == 1 and all(c["kind"] == "query" for c in all_calls),
+              f"calls={[(c['kind'], c['result']) for c in all_calls]}")
+    rep.check("模拟 API 中没有任何 Job", len(stack.api_jobs()) == 0)
+
+
+def scenario_quota_one_receipt_lost_verify(stack: Stack, rep: Reporter) -> None:
+    """S9 额度恒为 1 + 建成丢回执：丢回执置 uncertain；重启后先查询核实命中，
+    不重复创建；随后第二点仍按 查空->续建 各用 1 轮完成。"""
+    rep.section("S9 额度1 + 丢回执：先核实结果再决定创建，每点最多 1 Job")
+    cfg = stack.configure(CANONICAL_CONFIG)
+    u1, u2 = cfg["slots"][0]["slot_uid"], cfg["slots"][1]["slot_uid"]
+    n1, n2 = cfg["slots"][0]["job_name"], cfg["slots"][1]["job_name"]
+    stack.advance("2026-11-01T07:30:00Z")
+    stack.set_fault("drop_response_after_commit")
+
+    r1 = stack.run_round(1, note="S9 R1 查询第一点")
+    rep.check("R1 查询第一点空（故障只作用于创建，未触发）",
+              [(c["kind"], c["result"]) for c in r1["calls"]] == [("query", "ok_empty")])
+
+    r2 = stack.run_round(1, note="S9 R2 续建第一点但回执丢失")
+    lost = [c for c in r2["calls"] if c["result"] == "error_receipt_lost_after_commit"]
+    rep.check("R2 的创建真实提交(HTTP 201)但回执丢失，调用仍扣费入账",
+              len(lost) == 1 and lost[0]["http_status"] == 201
+              and lost[0]["kind"] == "create" and lost[0]["charged"] == 1,
+              f"calls={[(c['kind'], c['result'], c['http_status']) for c in r2['calls']]}")
+    cur = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("第一点标记 uncertain（不是 scheduled 检查点），API 侧 Job 已存在",
+              cur[u1]["status"] == "uncertain" and cur[u1]["reconcile_phase"] == "none"
+              and n1 in [j["metadata"]["name"] for j in stack.api_jobs()],
+              f"status={cur[u1]['status']} jobs={[j['metadata']['name'] for j in stack.api_jobs()]}")
+
+    stack.restart_controller()
+    stack.get("/api/health")
+    r3 = stack.run_round(1, note="S9 R3 重启后先查询核实")
+    rep.check("R3 只发 1 次查询即 ok_found 对账，不补发创建",
+              r3["round"]["calls_used"] == 1
+              and [(c["kind"], c["result"]) for c in r3["calls"]] == [("query", "ok_found")],
+              f"calls={[(c['kind'], c['result']) for c in r3['calls']]}")
+    cur = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("第一点对账 created（reconciled_by_query）",
+              cur[u1]["status"] == "created"
+              and cur[u1]["last_result"] == "reconciled_by_query"
+              and cur[u1]["job_name_actual"] == n1)
+    u1_creates = [c for c in stack.get("/api/calls?slot_uid=" + u1)["items"]
+                  if c["kind"] == "create"]
+    rep.check("第一点全程仅 1 次创建调用（丢回执那次），无重复 POST",
+              len(u1_creates) == 1 and u1_creates[0]["result"]
+              == "error_receipt_lost_after_commit",
+              f"creates={[(c['round_id'], c['result']) for c in u1_creates]}")
+
+    r4 = stack.run_round(1, note="S9 R4 查询第二点")
+    rep.check("R4 查询第二点空",
+              [(c["kind"], c["result"]) for c in r4["calls"]] == [("query", "ok_empty")])
+    r5 = stack.run_round(1, note="S9 R5 续建第二点")
+    rep.check("R5 续建第二点成功",
+              [(c["kind"], c["result"]) for c in r5["calls"]] == [("create", "ok")])
+    u2_calls = [c for c in stack.get("/api/calls?slot_uid=" + u2)["items"]]
+    rep.check("第二点台账同样为 1 查询 + 1 创建",
+              [c["kind"] for c in u2_calls] == ["query", "create"]
+              and sum(1 for c in u2_calls if c["kind"] == "create") == 1,
+              f"calls={[(c['round_id'], c['kind'], c['result']) for c in u2_calls]}")
+    jobs = stack.api_jobs()
+    rep.check("最终 API 恰好 2 个 Job（丢回执没有造成重复）",
+              len(jobs) == 2 and {j["metadata"]["name"] for j in jobs} == {n1, n2},
+              f"jobs={sorted(j['metadata']['name'] for j in jobs)}")
+    posts = [q for q in stack.api_requests() if q["method"] == "POST" and "/jobs" in q["path"]]
+    rep.check("API 请求日志恰有 2 次 POST（每点一次）", len(posts) == 2,
+              f"posts={[(p['path'], p['status']) for p in posts]}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="CronJob 补跑演练端到端自测")
     parser.add_argument("--base-url", default=None, help="已运行控制器地址（远程模式）")
@@ -630,6 +842,9 @@ def main() -> int:
         scenario_disconnect_restart_catchup(stack, rep)
         scenario_receipt_lost_restart_reconcile(stack, rep)
         scenario_multi_day_quota_truncation(stack, rep)
+        scenario_quota_one_forever_with_restart(stack, rep)
+        scenario_quota_one_deadline_after_empty(stack, rep)
+        scenario_quota_one_receipt_lost_verify(stack, rep)
     except Exception as exc:  # noqa: BLE001
         rep.check("脚本异常中断", False, repr(exc))
         import traceback

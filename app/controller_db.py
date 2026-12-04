@@ -20,13 +20,23 @@ from typing import Any, Iterable
 
 from .timeplan import PlannedSlot, parse_iso_utc, to_iso_utc
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+# 计划点跨轮对账检查点：
+#   none                       —— 没有“查询已空、创建被额度打断”的待续动作；
+#   query_empty_pending_create —— 上一轮已按 slot-uid 查询确认 API 中无 Job，
+#                                但额度恰好在查询后用尽，创建被 defer 到下一轮。
+# 该状态落 SQLite，因此“每轮额度恒为 1”时，下一轮（甚至控制器进程重启后）
+# 可以直接续发创建，而不是每轮都重复查第一个计划点导致永久卡住。
+PHASE_NONE = "none"
+PHASE_QUERY_EMPTY_PENDING_CREATE = "query_empty_pending_create"
 
 _SLOT_COLUMNS = [
     "slot_uid", "local_date", "local_clock", "utc_scheduled", "utc_compact",
     "tz_name", "tz_abbr", "utc_offset_minutes", "fold", "occurrence_index",
     "job_name", "status", "attempts", "job_name_actual", "last_error",
-    "last_result", "created_round_id", "updated_real",
+    "last_result", "created_round_id", "reconcile_phase", "query_round_id",
+    "updated_real",
 ]
 
 
@@ -92,6 +102,8 @@ class ControllerStore:
                     last_error TEXT,
                     last_result TEXT,
                     created_round_id INTEGER,
+                    reconcile_phase TEXT NOT NULL DEFAULT 'none',
+                    query_round_id INTEGER,
                     updated_real TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_slots_status ON schedule_slots(status);
@@ -157,6 +169,29 @@ class ControllerStore:
                 "INSERT OR IGNORE INTO fault_state(id, mode, armed, one_shot, updated_real) "
                 "VALUES(1, 'off', 0, 1, ?)",
                 (now_real_iso(),),
+            )
+            self._migrate_slots_checkpoint()
+
+    def _migrate_slots_checkpoint(self) -> None:
+        """为旧版数据库补齐跨轮检查点列（CREATE TABLE IF NOT EXISTS 不会改已有表）。"""
+        with self._lock:
+            existing = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(schedule_slots)")
+            }
+            if "reconcile_phase" not in existing:
+                self._conn.execute(
+                    "ALTER TABLE schedule_slots ADD COLUMN reconcile_phase "
+                    f"TEXT NOT NULL DEFAULT '{PHASE_NONE}'"
+                )
+            if "query_round_id" not in existing:
+                self._conn.execute(
+                    "ALTER TABLE schedule_slots ADD COLUMN query_round_id INTEGER"
+                )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_slots_phase ON schedule_slots(reconcile_phase)"
+            )
+            self._conn.execute(
+                "UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),)
             )
 
     # ------------------------------------------------------------------ config
@@ -374,9 +409,13 @@ class ControllerStore:
         with self._lock:
             self._conn.execute("DELETE FROM api_calls")
             self._conn.execute("DELETE FROM rounds")
-            self._conn.execute("UPDATE schedule_slots SET status='scheduled', attempts=0, "
-                               "job_name_actual=NULL, last_error=NULL, last_result=NULL, "
-                               "created_round_id=NULL, updated_real=? ", (now_real_iso(),))
+            self._conn.execute(
+                "UPDATE schedule_slots SET status='scheduled', attempts=0, "
+                "job_name_actual=NULL, last_error=NULL, last_result=NULL, "
+                "created_round_id=NULL, reconcile_phase='none', query_round_id=NULL, "
+                "updated_real=? ",
+                (now_real_iso(),),
+            )
             self._conn.execute(
                 "UPDATE fault_state SET mode='off', armed=0, updated_real=?", (now_real_iso(),)
             )

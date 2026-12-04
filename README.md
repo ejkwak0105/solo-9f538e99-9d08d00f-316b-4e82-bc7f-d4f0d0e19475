@@ -13,7 +13,10 @@
   2. Job **建成后丢失回执**；
 - 恢复按**轮（round）**进行，每轮可设 **API Server 调用额度**，查询与创建都扣额度，
   用尽即停、下一轮继续；
-- 查询接口展示**各计划点是否实际建成**以及**每一轮的逐次调用台账**。
+- **额度一直设为 1 也能建完两个 Job**：查询为空的结果会作为跨轮检查点落 SQLite，
+  下一轮（含控制器重启后）直接续发创建，不再每轮重复查第一个计划点而卡死；
+- 查询接口展示**各计划点是否实际建成**以及**每一轮的逐次调用台账**
+  （含每次调用所在轮次与各 Job 的建成轮次）。
 
 ---
 
@@ -46,7 +49,9 @@
 **控制器重启不触碰 API 库**——这是“建成后丢回执，重启后靠查询对账去重”的基础。
 
 控制器 SQLite 表：`config`（场景参数）、`clock_state`（虚拟时钟）、
-`schedule_slots`（计划点与状态）、`rounds`（轮次与额度用量）、
+`schedule_slots`（计划点与状态，含跨轮检查点列 `reconcile_phase` /
+`query_round_id`，旧版 v1 库启动时自动 `ALTER TABLE` 迁移到 schema v2）、
+`rounds`（轮次与额度用量）、
 `api_calls`（逐次调用台账：查询/创建、HTTP 状态、结果、是否实际发出、扣费）、
 `fault_state`（故障武装状态）、`controller_events`（启动/重启/配置/时钟事件）。
 所有状态落盘，进程重启后完整恢复。
@@ -57,6 +62,8 @@
 
 1. **过期清扫（本地决策，不扣 API 额度）**：已到点但未建成、且当前虚拟时钟
    `now > catchup_deadline` 的计划点标记 `skipped_expired`；尚未到点的不处理。
+   清扫在取候选与任何调用**之前**执行，所以“上一轮查空、检查点待创建”的点
+   一旦在本轮开始时已过截止，也会先被跳过，**绝不会再创建**。
 2. 按 UTC 顺序取到点且可重试（`scheduled/failed/uncertain`）的计划点。
 3. 每个计划点**先查询**（按 `drill/slot-uid` 标签）：
    - 查到 Job → 直接对账为 `created`（`reconciled_by_query`），不再创建；
@@ -64,6 +71,14 @@
    - 每次查询/创建尝试都扣 1 额度（失败调用也记录、也扣费）；
    - 每次调用前检查额度，用尽立即结束本轮，轮次状态 `quota_exhausted`，
      未完成动作下一轮（可设新额度）继续。
+4. **跨轮查询检查点（额度恒为 1 不卡死的关键，本次修复）**：查询得到
+   `ok_empty` 后立即把 `schedule_slots.reconcile_phase='query_empty_pending_create'`
+   与 `query_round_id` 落盘。若额度恰好在查询后用尽（quota=1 时必然如此），
+   下一轮对该点**跳过重复查询、直接续发创建**（仍扣 1 次额度，台账记为
+   `created_resumed` 并带 `resumed_from_round`）；控制器进程重启后检查点依旧。
+   检查点在创建成功 / 409 / 失败置 `failed` / 丢回执置 `uncertain` / 过期时清除。
+   安全兜底不变：`uncertain` 永远先查询核实；检查点续建若撞已存在 Job 会收 409
+   并对账；模拟 API 的 Job `name` 与 `slot-uid` 双唯一约束保证每点最多一个 Job。
 
 ### 4. 两类故障注入与重启恢复（`app/k8s_client.py`）
 
@@ -216,16 +231,61 @@ PYTHONPATH=. .venv/bin/python -m pytest tests/ -q
 ### 步骤 4：按额度跑恢复轮次
 
 `POST /api/controller/round`，例如 `{"quota": 2, "note": "恢复第一轮"}`。
-响应包含 `round`（状态、`calls_used`、摘要）、`calls`（逐次调用）、
-`outcomes`（每个计划点的动作与结果）。
+在 `/docs` 中该接口已内置 `quota_one_step`（额度 1）与 `quota_two`（额度 2）
+两个请求示例，可直接 Execute。响应包含 `round`（状态、`calls_used`、摘要）、
+`calls`（逐次调用）、`outcomes`（每个计划点的动作与结果，续建时带
+`resumed_from_round`）。
 
-推荐节奏（与自测 S1 一致）：
+#### 4a. 额度恒为 1 的修复剧本（本题点名演示，与自测 S7 一致）
+
+时钟停在步骤 2 的 `2026-11-01T07:30:00Z`（恢复后、`12:00Z` 截止前），
+**每轮只给 1 次调用**，连续 4 轮即可建完两个 Job；轮间随时可以重启控制器：
+
+| 轮次 | 请求 | 本轮唯一调用 | 落库状态变化 | 建成轮次 |
+|---|---|---|---|---|
+| R1 | `{"quota":1}` | `GET .../jobs?labelSelector=drill/slot-uid=...0530Z` → `ok_empty` | 第一点 `scheduled` + 检查点 `query_empty_pending_create`（`query_round_id=R1`） | — |
+| — | **重启控制器**（`POST /api/controller/restart` 或 `docker compose restart controller`） | — | 检查点/轮次/台账从 SQLite 恢复 | — |
+| R2 | `{"quota":1}` | `POST .../jobs`（凭检查点**直接续建，不再查询**）→ `ok 201` | 第一点 `created`，`created_round_id=R2` | **R2** |
+| R3 | `{"quota":1}` | `GET ...?slot-uid=...0630Z` → `ok_empty` | 第二点检查点落盘 | — |
+| — | **再重启一次**（可选，演示第二点检查点跨重启） | — | 检查点仍在 | — |
+| R4 | `{"quota":1}` | `POST .../jobs` → `ok 201` | 第二点 `created`，`created_round_id=R4`，轮次 `completed` | **R4** |
+
+核对（台账能查到每次调用与各 Job 建成轮次）：
+
+```bash
+curl -s http://localhost:8000/api/rounds | python -m json.tool   # 4 轮，每轮 used=1
+curl -s 'http://localhost:8000/api/calls' | python -m json.tool  # 4 条：query/create/query/create，均 charged=1
+curl -s http://localhost:8000/api/slots | python -m json.tool    # 两点 created，created_round_id=2 / 4
+curl -s http://localhost:8000/api/report                        # Markdown 报告含每轮台账与建成轮次
+curl -s http://localhost:8001/sim/jobs                           # 模拟 API 恰有 2 个 Job
+```
+
+本仓库已用 Compose 等价双进程栈（相同 uvicorn 命令/环境变量/端口，真实 kill
+并重启控制器进程）完整实录该剧本，证据见
+[`docs/quota-one-demo.log`](docs/quota-one-demo.log) 与
+[`docs/quota-one-report.md`](docs/quota-one-report.md)。
+
+**过截止变体（与自测 S8 一致）**：R1 额度 1 查第一点得到空检查点后，
+`POST /api/clock/advance {"to":"2026-11-01T12:01:00Z"}`（已过 `12:00Z` 截止），
+再跑 `{"quota":1}`：本轮过期清扫把两个点都置 `skipped_expired`、**0 次 API
+调用、没有任何创建**——即使上轮查空也不能创建。
+
+**丢回执变体（与自测 S9/S5 一致）**：武装 `drop_response_after_commit` 后按
+额度 1 跑：R1 查空 → R2 续建 POST 真实 201 但回执丢失（点置 `uncertain`，
+台账保留 HTTP 201）→ 重启 → R3 额度 1 只发 1 次查询即 `ok_found` 对账，
+**不再 POST**；随后 R4 查第二点、R5 续建。每点全程仅 1 次创建。
+
+#### 4b. 额度 2 的推荐节奏（旧剧本，与自测 S1 一致）
 
 1. 先 `quota=2` 跑第一轮：第一个时刻的“查询 + 创建”恰好用满 2 次，
    轮次 `quota_exhausted`，第二个时刻未开始；
 2. 再 `quota=2` 跑第二轮：第二个时刻建成；
 3. `GET /api/slots` 确认两个 `created`；`GET /api/overview` 看全貌；
    或直接 `GET /api/report` 看 Markdown 报告。
+
+> 说明：修复后即使上一轮额度 1 只完成了查询，下一轮用 `quota=2` 也会先
+> 续建被打断的点（1 次调用），再开始下一个点的查询（1 次），推进只会更快、
+> 不会重复查询已检查过的点。
 
 ### 步骤 5：故障演练中的重启与补跑
 
@@ -258,42 +318,54 @@ Uvicorn 0.34.0、httpx 0.28.1、Pydantic 2.10.4、pytest 8.3.4；
 
 ### 1. 自动化测试
 
-- `pytest tests/ -q`：**13 passed**
+- `pytest tests/ -q`：**16 passed**
   - `tests/test_timeplan.py`（7 项）：拨回日双瞬间/偏移/fold、Job 名稳定、
     相邻日偏移、多日排序、2025 年拨回同样双时刻、ISO 解析；
-  - `tests/test_reconcile.py`（6 项）：双时刻额度跨轮、额度 1 卡在查询后、
-    断开+重启+补跑、丢回执+重启对账去重、过期跳过、分阶段时钟部分过期。
+  - `tests/test_reconcile.py`（9 项）：双时刻额度跨轮、额度 1 查询/创建跨轮
+    检查点续建、**额度恒 1 四轮建完双 Job + 关库重开模拟重启接续**、
+    **查空检查点后过截止只过期不创建**、**额度 1 丢回执先查询核实不重复创建**、
+    断开+重启+补跑、丢回执+重启对账去重、过期跳过、分阶段时钟部分过期；
   - 其中“重启”用关闭并重新打开同一 SQLite 文件模拟进程重启，
-    内存 Fake API 跨重启保留 Job。
+    内存 Fake API 跨重启保留 Job；另用旧版 v1 表结构验证了 schema v2 自动迁移。
 
 ### 2. 端到端自测（真实 HTTP + 真实进程重启）
 
 `scripts/self_test.py` 默认 `spawn-local` 模式自动拉起两个 uvicorn 进程，
-**52/52 项检查全部通过**（退出码 0），覆盖 S0–S6：
+**85/85 项检查全部通过**（退出码 0），覆盖 S0–S9（本轮新增 S7–S9 共 33 项）：
 
 | 场景 | 验证点 | 结果 |
 |---|---|---|
-| S0 | `/docs` 200 且含 Swagger；`/openapi.json` 含全部 10 个端点 | ✅ |
-| S1 | 双 01:30 = 05:30Z(EDT,-240,f0)/06:30Z(EST,-300,f1)；额度 2 两轮续跑；API 恰 2 Job；重复轮次 0 调用不重建 | ✅ 15 项 |
+| S0 | `/docs` 200 且含 Swagger；`/openapi.json` 含全部端点与额度 1 示例 | ✅ |
+| S1 | 双 01:30 = 05:30Z(EDT,-240,f0)/06:30Z(EST,-300,f1)；额度 2 两轮续跑；API 恰 2 Job；重复轮次 0 调用不重建 | ✅ 14 项 |
 | S2 | 截止 06:00、07:30 恢复：两点均 `skipped_expired`，0 调用、0 Job | ✅ |
 | S3 | 截止 06:15/06:20 恢复：05:30 点过期跳过、06:30 点未到点保持 scheduled；推进后第二个也过期 | ✅ |
-| S4 | **断开未落库**：台账 `request_sent=0`、API 仅 1 Job、POST 日志仅 1 条；**真实 kill 控制器进程（pid 383→389）并重启**；重启后状态恢复；补跑先 `ok_empty` 再 `ok`；最终 2 Job 无重复 | ✅ 13 项 |
-| S5 | **建成丢回执**：失败调用保留 HTTP 201；API 侧已有 2 Job、2 条 POST；**真实重启（pid 389→395）**；对账轮仅 1 次 `query/ok_found`；第一点全程仅 1 次创建调用 | ✅ 11 项 |
+| S4 | **断开未落库**：台账 `request_sent=0`、API 仅 1 Job、POST 日志仅 1 条；**真实 kill 控制器进程并重启**；重启后状态恢复；补跑先 `ok_empty` 再 `ok`；最终 2 Job 无重复 | ✅ 12 项 |
+| S5 | **建成丢回执**：失败调用保留 HTTP 201；API 侧已有 2 Job、2 条 POST；**真实重启**；对账轮仅 1 次 `query/ok_found`；第一点全程仅 1 次创建调用 | ✅ 9 项 |
 | S6 | 三日 4 时刻；每轮额度 3 经 4 轮（3/3/3/2 次调用）全部建成；Job 名含 `20261031t0530z / 20261101t0530z / 20261101t0630z / 20261102t0630z`；每轮不超额度 | ✅ |
+| S7 | **本题修复回归**：默认双场景、时钟停 07:30；额度恒 1 共 4 轮，调用序列严格为 `query(0530)→create(0530,R2)→query(0630)→create(0630,R4)`，每轮 seq=1 且扣费；**两次真实 kill/重启控制器**（分别在两个查空检查点之后）检查点从 SQLite 恢复；两点 `created_round_id=2/4`；台账 4 条、每点 1 查询+1 创建；API 恰 2 Job；幂等轮 0 调用 | ✅ 16 项 |
+| S8 | **截止规则**：R1 额度 1 查空留检查点 → 时钟推到 12:01（过 12:00 截止）→ R2 额度 1 零调用、两点 `skipped_expired`、检查点清除、全程无 create、API 0 Job | ✅ 6 项 |
+| S9 | **额度 1 + 丢回执**：R2 续建 POST 真实 201 后回执丢失（`uncertain`）→ 真实重启 → R3 仅 1 次 `query/ok_found` 对账、不补 POST；R4 查第二点、R5 续建；第二点台账同样 1 查询+1 创建；最终 2 Job、API POST 日志恰 2 条 | ✅ 11 项 |
 
 证据文件：
 
-- 逐项结果表（脚本生成）：[`docs/selftest-report.md`](docs/selftest-report.md)
-- 完整控制台输出（含两次真实重启的 PID 与全部 PASS 明细）：
+- 逐项结果表（脚本生成，85/85）：[`docs/selftest-report.md`](docs/selftest-report.md)
+- 完整控制台输出（含 S4/S5/S7×2/S9 共 5 次真实重启的 PID 与全部 PASS 明细）：
   [`docs/selftest-console.log`](docs/selftest-console.log)
+- **额度 1 `/docs` 剧本专项实录**（Compose 等价双进程栈、8000/8001 端口、
+  两次真实进程重启，含 Part B 过截止）：[`docs/quota-one-demo.log`](docs/quota-one-demo.log)
+- 该剧本生成的中文 Markdown 报告（可见两点建成轮次 R2/R4 与逐轮台账）：
+  [`docs/quota-one-report.md`](docs/quota-one-report.md)
 - 另以 `scripts/run_local.sh` 起常驻栈、用 `--base-url/--api-base` 远程模式
-  跑同一套脚本：**52/52 通过**（该模式重启走 `POST /api/controller/restart`）。
+  跑同一套脚本：**85/85 通过**（该模式重启走 `POST /api/controller/restart`
+  进程内重载，事件表记录 5 次 `controller_restart`）。
+- Docker Compose 校验：本机无 docker 守护进程且非 root/无 user namespace，
+  无法 `compose up`；已用官方 Compose v2 二进制执行
+  `docker compose -f docker-compose.yml config`（等价 `compose config`）
+  **退出码 0**，服务/命令/环境/健康检查/依赖/卷渲染正确；随后用与 Compose
+  完全相同的 uvicorn 命令、环境变量语义和端口拉起双进程完成上述全部实测。
 - 手工边界检查：错误停摆顺序/空推进/`quota=0`/非法故障模式均 422，
   未到恢复时刻跑轮次 409，未知轮次 404，`GET /api/report` 返回中文 Markdown；
-  `docker-compose.yml` 通过 YAML 解析与服务/依赖/环境变量结构校验。
-
-**题目点名的两项自测均已实测通过**：双时刻分别建成（S1/S6），
-断开后重启补跑且不重复（S4）；丢回执重启对账（S5）为额外加固验证。
+  `python -m compileall` 通过；旧版 v1 控制器库可自动迁移到 schema v2。
 
 ---
 
@@ -306,47 +378,55 @@ Uvicorn 0.34.0、httpx 0.28.1、Pydantic 2.10.4、pytest 8.3.4；
 ├── requirements.txt            # fastapi/uvicorn[standard]/httpx/pydantic（实测版本锁定）
 ├── requirements-dev.txt        # pytest
 ├── .dockerignore / .gitignore
-├── README.md                   # 本说明（做成 / 实测 / 待补）
+├── README.md                   # 本说明（做成 / 修复 / 实测 / 待补）
 ├── app/
 │   ├── settings.py             # 环境变量与默认演练场景
 │   ├── timeplan.py             # 纽约 DST 双 01:30 -> UTC 瞬间（含往返校验）
 │   ├── schemas.py              # /docs 请求模型与校验
-│   ├── controller_db.py        # 控制器 SQLite（config/clock/slots/rounds/calls/fault/events）
+│   ├── controller_db.py        # 控制器 SQLite（config/clock/slots 含跨轮检查点迁移/rounds/calls/fault/events）
 │   ├── k8s_store.py            # 模拟 API SQLite（k8s_jobs + 请求日志，唯一约束）
 │   ├── k8s_client.py           # httpx 客户端、两类故障注入、Job 清单构造
-│   ├── reconcile.py            # 轮次引擎：过期清扫/额度/先查后建/状态流转
+│   ├── reconcile.py            # 轮次引擎：过期清扫/额度/查空检查点续建/先查后建/状态流转
 │   ├── api_server.py           # 模拟 K8s API FastAPI（:8001）
-│   └── main.py                 # 控制器 FastAPI（:8000，/docs 与全部查询端点）
+│   └── main.py                 # 控制器 FastAPI（:8000，/docs 与全部查询端点、额度1示例）
 ├── scripts/
-│   ├── self_test.py            # 52 项 E2E（spawn 自动双进程+真实重启 / remote / --docker）
+│   ├── self_test.py            # 85 项 E2E（S0–S9；spawn 自动双进程+真实重启 / remote / --docker）
 │   └── run_local.sh            # 本地双进程一键启动
 ├── tests/
 │   ├── test_timeplan.py        # 7 项时区测试
-│   └── test_reconcile.py       # 6 项轮次/故障/重启测试
+│   └── test_reconcile.py       # 9 项轮次/检查点/故障/重启/过期测试
 └── docs/
-    ├── selftest-report.md      # 最近一次 E2E 逐项报告
-    └── selftest-console.log    # 最近一次 E2E 完整控制台日志
+    ├── selftest-report.md      # 最近一次 E2E 逐项报告（85 项）
+    ├── selftest-console.log    # 最近一次 E2E 完整控制台日志（含 5 次真实重启）
+    ├── quota-one-demo.log      # 额度 1 四轮建完双 Job + 两次重启的 /docs 实操实录
+    └── quota-one-report.md     # 该额度 1 剧本生成的中文 Markdown 报告（建成轮次 R2/R4）
 ```
 
-交付前已核对：`python -m compileall` 与两应用导入均通过；
-`pytest` 13/13；E2E 52/52；工作区无残留测试进程与临时数据库
-（自测数据在 `/tmp/cron-drill-selftest-*`，仓库内不产生 `data/`）。
+交付前已核对：`python -m compileall` 与两应用导入、OpenAPI 生成均通过；
+`pytest` 16/16；E2E（spawn 真实进程重启）85/85；远程常驻栈模式同样 85/85；
+额度 1 专项实录退出码 0；工作区无残留测试进程与端口占用
+（自测数据在 `/tmp/cron-drill-selftest-*` 与 `/tmp/demo-stack/`，仓库内不产生 `data/`）。
 
 ---
 
 ## 七、待补事项与已知限制（如实说明）
 
-1. **Docker Compose 未在本沙箱实际执行**：该环境没有 `docker`/`docker-compose`
-   二进制、当前用户非 root 且无 sudo，`unshare -Ur` 被内核拒绝
-   （无法 rootless Docker）。因此 `docker compose up --build` 尚未在此机器实跑；
-   已完成的等价验证是：用与 Compose 完全相同的 uvicorn 启动命令、相同的
-   环境变量语义（仅 API 地址由容器名 `api:8001` 换为 `127.0.0.1:端口`）
-   跑通双进程全链路与真实进程重启；`docker-compose.yml` 已通过 YAML 与结构校验，
-   依赖版本与本地实测安装一致。在有 Docker 的环境请执行
-   `docker compose up --build` 后运行
-   `.venv/bin/python scripts/self_test.py --docker`（脚本的 Docker 模式已实现，
-   会自动 `compose up --build -d` 并用 `docker compose restart controller`
-   做重启，但该路径在本机未能验证）。
+1. **Docker Compose 栈未在本沙箱真正 `up`**：该环境没有 `docker` 守护进程/CLI、
+   当前用户非 root 且无 sudo，`unshare -Ur` 被内核拒绝（无法 rootless Docker），
+   因此 `docker compose up --build` 无法在此机器实跑。已完成的替代验证：
+   ① 下载官方 Compose v2.29.7 二进制执行 `docker compose -f docker-compose.yml config`
+   **退出码 0**，渲染出的两个服务的 uvicorn 命令、`/data` 卷、环境变量
+   （控制器 `K8S_API_BASE_URL=http://api:8001`）、健康检查与
+   `depends_on: service_healthy` 均正确；② 用与 Compose 完全相同的 uvicorn
+   启动命令、相同环境变量语义（仅 API 地址由容器名 `api:8001` 换为
+   `127.0.0.1:8001`，端口仍是 8000/8001，两个 SQLite 同放一个数据目录，
+   等价命名卷 `/data`）拉起双进程，跑通 S0–S9 全套（最终 85/85）与额度 1 专项实录，
+   并在实录中用真实 kill/重拉控制器进程等价 `docker compose restart controller`。
+   在有 Docker 的环境请执行 `docker compose up --build` 后运行
+   `.venv/bin/python scripts/self_test.py --docker`（Docker 模式会自动
+   `compose up --build -d` 并用 `docker compose restart controller` 做重启；
+   新版 S7/S9 的两次重启同样走该路径；旧卷中的 v1 控制器库会在启动时自动
+   迁移到 schema v2）。该 `--docker` 路径本身在本机未能验证。
 2. **故障是确定性的传输层模拟**：`disconnect_before_write` 采用“不发出请求 +
    抛出模拟断连”的方式（台账与 API 请求日志可证明未到达/未落库），
    没有制造真实 TCP RST、半开连接或网络分区；`drop_response_after_commit`

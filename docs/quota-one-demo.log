@@ -1,0 +1,69 @@
+==============================================================================
+额度=1 补跑 + 重启接续 · /docs 实操实录（Docker Compose 等价双进程栈）
+时间(真实)：2026-12-04 14:16:39  Python：3.11.2
+数据目录（等价 compose 命名卷 drill-data:/data）：/tmp/demo-stack/data
+==============================================================================
+  拉起 api(模拟 K8s API :8001): pid=437 cmd=/tmp/drill-venv/bin/python -m uvicorn app.api_server:app --host 0.0.0.0 --port 8001 log=/tmp/demo-stack/logs/api.log
+  拉起 controller(:8000): pid=443 cmd=/tmp/drill-venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 log=/tmp/demo-stack/logs/controller.log
+两个服务均就绪（对应 compose 的 healthcheck 通过、depends_on healthy）。
+
+[0] GET /docs -> 200 | Swagger UI: True | round 示例: ['quota_one_step', 'quota_two']
+
+[1] POST /api/drill/config （默认双 01:30 场景）
+    slot 0130-20261101T0530Z  2026-11-01T05:30:00+00:00  EDT UTC-4 fold=0  job=inspect-ny-20261101t0530z
+    slot 0130-20261101T0630Z  2026-11-01T06:30:00+00:00  EST UTC-5 fold=1  job=inspect-ny-20261101t0630z
+    api_reset = {'reset': True, 'jobs_count': 0}
+
+[2] POST /api/clock/advance {to: 2026-11-01T07:30:00Z}
+    clock=2026-11-01T07:30:00+00:00 crossed_outage_end=True recovered=True past_deadline=False
+
+[3] 连续 4 轮 POST /api/controller/round {quota:1}（每轮仅一次调用）
+  R1 id=1 status=quota_exhausted used=1
+     calls: #1 query/list_jobs 261101T0530Z -> ok_empty(http=200,charged=1,sent=1)
+     第一点状态=scheduled phase=query_empty_pending_create query_round=1
+
+  --- 中途重启控制器 #1（等价 docker compose restart controller；检查点在 SQLite）---
+  .. 真实重启 controller：SIGTERM 进程组 pid=443
+  .. 控制器已重启 pid=449 health.controller=ok api_reachable=True
+     重启后第一点 phase=query_empty_pending_create query_round=1 轮次表保留 1 轮
+  R2 id=2 status=quota_exhausted used=1
+     calls: #1 create/create_job 261101T0530Z -> ok(http=201,charged=1,sent=1)
+     outcomes: 261101T0530Z=created_resumed(resumed_from=R1), 261101T0630Z=None
+     第一点状态=created actual=inspect-ny-20261101t0530z 建成轮次=R2 last_result=created_resumed_after_checkpoint
+  R3 id=3 status=quota_exhausted used=1
+     calls: #1 query/list_jobs 261101T0630Z -> ok_empty(http=200,charged=1,sent=1)
+     第二点状态=scheduled phase=query_empty_pending_create
+
+  --- 中途重启控制器 #2（第二点查空、创建未发之间）---
+  .. 真实重启 controller：SIGTERM 进程组 pid=449
+  .. 控制器已重启 pid=455 health.controller=ok api_reachable=True
+  R4 id=4 status=completed used=1
+     calls: #1 create/create_job 261101T0630Z -> ok(http=201,charged=1,sent=1)
+     第一点 05:30Z EDT: status=created job=inspect-ny-20261101t0530z 建成轮次=R2 last_result=created_resumed_after_checkpoint
+     第二点 06:30Z EST: status=created job=inspect-ny-20261101t0630z 建成轮次=R4 last_result=created_resumed_after_checkpoint
+
+[4] 台账与 API Server 独立核对
+    Round #1 quota=1 used=1 q=1 c=0 status=quota_exhausted note=演示 R1 查第一点
+    Round #2 quota=1 used=1 q=0 c=1 status=quota_exhausted note=演示 R2 续建第一点
+    Round #3 quota=1 used=1 q=1 c=0 status=quota_exhausted note=演示 R3 查第二点
+    Round #4 quota=1 used=1 q=0 c=1 status=completed note=演示 R4 重启后续建第二点
+    /api/calls 共 4 条；每次调用均 charged=1：True
+    模拟 API /sim/jobs：2 个 -> ['inspect-ny-20261101t0530z', 'inspect-ny-20261101t0630z']
+    模拟 API /sim/requests：Job 相关 GET=3 POST=2 POST 状态=[201, 201]
+    Markdown 报告已写入 docs/quota-one-report.md（长度 2366 字符）
+
+==============================================================================
+Part B · 下轮开始已过截止：即使上轮查空也不能创建
+==============================================================================
+  B-R1 used=1 calls=#1 query/list_jobs 261101T0530Z -> ok_empty(http=200,charged=1,sent=1)
+  B-R2 status=completed used=0 summary=quota=1 calls_used=0 created=0 reconciled=0 skipped_expired=2 failed=0 uncertain=0 waiting_quota=0 resumed=0 status=completed
+    0130-20261101T0530Z status=skipped_expired phase=none last_error=当前虚拟时间 2026-11-01T12:01:00+00:00 已超过补跑截止 2026-11-01T12:00:00+00:00
+    0130-20261101T0630Z status=skipped_expired phase=none last_error=当前虚拟时间 2026-11-01T12:01:00+00:00 已超过补跑截止 2026-11-01T12:00:00+00:00
+  本场景台账调用数=1（应只有 1 次 query），create 数=0，API Job 数=0
+  Part B 结论：PASS — 过截止后检查点未触发任何创建
+
+==============================================================================
+实录完成：额度 1 四轮建完双 Job、两次重启接续、截止规则均已验证。
+==============================================================================
+  .. 真实重启 controller：SIGTERM 进程组 pid=455
+  .. 真实重启 api：SIGTERM 进程组 pid=437

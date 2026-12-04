@@ -332,7 +332,25 @@ def set_fault(body: FaultIn) -> dict[str, Any]:
 # --------------------------------------------------------------------------- controller
 @app.post("/api/controller/round", tags=["控制器轮次"],
           summary="执行一个恢复轮次（设置本轮 API 调用额度）")
-def run_controller_round(body: RoundIn) -> dict[str, Any]:
+def run_controller_round(
+    body: RoundIn = Body(
+        ...,
+        openapi_examples={
+            "quota_one_step": {
+                "summary": (
+                    "额度恒为 1 的修复剧本：每轮只发 1 次调用，按 "
+                    "查第一点 → 续建第一点 → 查第二点 → 续建第二点 共 4 轮建完双 Job；"
+                    "查空后的创建检查点落 SQLite，中途重启也能接续"
+                ),
+                "value": {"quota": 1, "note": "额度1恢复轮（每轮一次调用）"},
+            },
+            "quota_two": {
+                "summary": "额度 2：第一轮恰好完成第一个计划点的 查询+创建",
+                "value": {"quota": 2, "note": "恢复第一轮，额度2"},
+            },
+        },
+    ),
+) -> dict[str, Any]:
     cfg = store.get_config()
     if cfg is None:
         raise HTTPException(status_code=409, detail="尚未配置演练，请先 POST /api/drill/config")
